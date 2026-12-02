@@ -729,14 +729,22 @@ def bluetoothctl(*args: str, timeout: float = 5.0) -> str:
 
 def connected_devices() -> list[dict]:
     """Connected Bluetooth devices that advertise Sony's app service."""
+    # `devices Connected` needs BlueZ 5.65+; older ones (Ubuntu 22.04's 5.64) answer "Too many
+    # arguments", so fall back to every known device and check "Connected: yes" in its info.
+    listing = bluetoothctl("devices", "Connected")
+    filtered = "Device " in listing
+    if not filtered:
+        listing = bluetoothctl("devices")
     devices = []
-    for line in bluetoothctl("devices", "Connected").splitlines():
+    for line in listing.splitlines():
         parts = line.split(None, 2)
         if len(parts) < 2 or parts[0] != "Device" or not MAC_RE.match(parts[1]):
             continue
         address = parts[1]
         name = parts[2].strip() if len(parts) > 2 else address
         info = bluetoothctl("info", address)
+        if not filtered and "connected: yes" not in info.lower():
+            continue
         if SERVICE_UUID in info.lower():
             devices.append({"address": address, "name": name})
     return devices

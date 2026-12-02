@@ -22,7 +22,7 @@ import subprocess
 import sys
 import threading
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 SONY_UUID = "96cc203e-5068-46ad-b32d-e316f5e069ba"  # Sony's control service
 HERE = os.path.dirname(os.path.realpath(__file__))
 DEFAULT_CLI = os.path.join(HERE, "sony-headphones")
@@ -162,6 +162,84 @@ def call_cli(cli: str, address: str | None, args: list[str], demo: bool = False,
     return done.returncode, state, error
 
 
+# -- Call mode: the headset's audio profile (PipeWire / PulseAudio, through pactl) ----------
+# Bluetooth headphones play music over A2DP (no microphone) and do calls over HFP/HSP, whose
+# best codec is mSBC (16 kHz both ways). Call apps can trigger the switch themselves, but a
+# switch in the middle of a call swaps the output under the app (it may lose all sound), so the
+# tray offers it as a choice made before the call.
+
+def audio_card(cards: list, address: str | None) -> dict | None:
+    """The sound card (pactl -f json list cards) of the headset with this Bluetooth address."""
+    if not address:
+        return None
+    for card in cards or []:
+        props = card.get("properties") or {}
+        if str(props.get("api.bluez5.address", "")).lower() == address.lower():
+            return card
+    return None
+
+
+def _profiles(card: dict) -> dict:
+    profiles = card.get("profiles") or {}
+    if isinstance(profiles, list):  # older pactl: a list of {"name": ...}
+        profiles = {p.get("name"): p for p in profiles}
+    return {name: p for name, p in profiles.items() if p.get("available", True)}
+
+
+def _best(card: dict, with_mic: bool) -> str | None:
+    candidates = [(p.get("priority", 0), name) for name, p in _profiles(card).items()
+                  if p.get("sinks", 0) > 0 and (p.get("sources", 0) > 0) == with_mic]
+    return max(candidates)[1] if candidates else None
+
+
+def call_profile(card: dict) -> str | None:
+    """Best profile with a microphone (mSBC before CVSD), or None."""
+    return _best(card, with_mic=True)
+
+
+def music_profile(card: dict) -> str | None:
+    """Best playback-only profile (LDAC, aptX, AAC, SBC... as the card ranks them), or None."""
+    return _best(card, with_mic=False)
+
+
+def in_call_mode(card: dict) -> bool:
+    active = _profiles(card).get(card.get("active_profile"))
+    return bool(active and active.get("sources", 0) > 0)
+
+
+def codec(card: dict, name: str | None) -> str:
+    """The codec a profile uses, from its description ('... codec LDAC)' -> 'LDAC'), or ''."""
+    description = str((_profiles(card).get(name) or {}).get("description", ""))
+    marker = "codec "
+    if marker not in description:
+        return ""
+    return description.split(marker, 1)[1].rstrip(")").strip()
+
+
+def pactl(args: list[str], timeout: float = 10) -> tuple[int, str]:
+    env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+    for key in ("XDG_RUNTIME_DIR", "PULSE_SERVER", "HOME"):
+        if os.environ.get(key):
+            env[key] = os.environ[key]
+    try:
+        done = subprocess.run(["pactl", *args], capture_output=True, text=True, timeout=timeout, env=env,
+                              check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 1, str(exc)
+    return done.returncode, done.stdout if done.returncode == 0 else done.stderr.strip()
+
+
+def read_cards() -> list:
+    code, out = pactl(["-f", "json", "list", "cards"])
+    if code:
+        return []
+    try:
+        cards = json.loads(out)
+    except ValueError:
+        return []
+    return cards if isinstance(cards, list) else []
+
+
 # ---------------------------------------------------------------------------
 # The tray
 # ---------------------------------------------------------------------------
@@ -200,7 +278,11 @@ class Tray:
         self.syncing = False
         self.jobs: queue.Queue = queue.Queue()
         self.pending_status = False
+        self.card: dict | None = None        # the headset's sound card (call mode)
+        self.audio_timer = None
         threading.Thread(target=self.worker, daemon=True).start()
+        if not args.demo:
+            threading.Thread(target=self.watch_audio, daemon=True).start()
 
         self.ind = AI.Indicator.new("sony-headphones-tray", "audio-headphones-symbolic",
                                     AI.IndicatorCategory.HARDWARE)
@@ -234,6 +316,9 @@ class Tray:
         self.connect_item = Gtk.MenuItem(label="Connect")
         self.connect_item.connect("activate", lambda _: self.connect_device())
         menu.append(self.connect_item)
+        self.call_item = Gtk.CheckMenuItem(label="Call mode (headset mic)")
+        self.call_item.connect("toggled", self.on_call_mode)
+        menu.append(self.call_item)
         menu.append(Gtk.SeparatorMenuItem())
 
         self.controls = []
@@ -313,8 +398,17 @@ class Tray:
 
         has_state = sit == OK
         features = s.get("features") or []
+        card = self.card
+        calls = card is not None and call_profile(card) is not None and sit in (OK, UNAVAILABLE, READING)
         self.syncing = True
         try:
+            self.call_item.set_visible(calls)
+            if calls:
+                on = in_call_mode(card)
+                self.call_item.set_active(on)
+                self.call_item.set_label(
+                    f"Call mode: headset mic on ({codec(card, card.get('active_profile')) or 'HFP'})"
+                    if on else "Call mode (headset mic)")
             for item in self.controls:
                 item.set_visible(sit in (OK, UNAVAILABLE, READING))
                 item.set_sensitive(has_state)
@@ -357,6 +451,25 @@ class Tray:
     def on_check(self, item, key):
         if not self.syncing:
             self.submit(["set", key, "on" if item.get_active() else "off"])
+
+    def on_call_mode(self, item):
+        card = self.card
+        if self.syncing or not card:
+            return
+        want = call_profile(card) if item.get_active() else music_profile(card)
+        if not want:
+            return
+        name = card["name"]
+
+        def run():
+            code, err = pactl(["set-card-profile", name, want])
+            GLib.idle_add(self.after_profile_change, code, err)
+        threading.Thread(target=run, daemon=True).start()
+
+    def after_profile_change(self, code, err):
+        self.message = f"Could not switch: {err or 'pactl failed'}" if code else None
+        self.schedule_audio_refresh(0)
+        return False
 
     def connect_device(self):
         if not self.device:
@@ -441,6 +554,44 @@ class Tray:
         except Exception:  # noqa: BLE001  (a notification is a nicety, never fatal)
             pass
 
+    # -- audio profile (call mode) ---------------------------------------------
+
+    def watch_audio(self):
+        """Follow `pactl subscribe`: any change to a sound card re-reads the headset's profile,
+        so the menu stays right when something else (a shortcut, the sound settings) switches it."""
+        while True:
+            GLib.idle_add(self.schedule_audio_refresh, 0)
+            try:
+                proc = subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, text=True)
+                for line in proc.stdout:
+                    if " on card " in line:
+                        GLib.idle_add(self.schedule_audio_refresh, 300)
+                proc.wait()
+            except OSError:
+                pass  # no pactl: the call-mode item just stays hidden
+            threading.Event().wait(5)  # the sound server restarted or isn't up yet
+
+    def schedule_audio_refresh(self, delay_ms=300):
+        if self.audio_timer is None:
+            self.audio_timer = GLib.timeout_add(delay_ms, self.refresh_audio)
+        return False
+
+    def refresh_audio(self):
+        self.audio_timer = None
+        address = self.device["address"] if self.device and self.device["connected"] else None
+
+        def run():
+            card = audio_card(read_cards(), address) if address else None
+            GLib.idle_add(self.set_card, card)
+        threading.Thread(target=run, daemon=True).start()
+        return False
+
+    def set_card(self, card):
+        self.card = card
+        self.update_ui()
+        return False
+
     # -- timers ---------------------------------------------------------------
 
     def schedule_status(self, seconds):
@@ -497,6 +648,8 @@ class Tray:
         elif newly_connected:
             self.situation, self.state, self.message, self.retry = READING, {}, None, 0
             self.schedule_status(0 if self.args.demo else FIRST_READ_S)
+        if not self.args.demo:
+            self.schedule_audio_refresh()
         self.update_ui()
 
 

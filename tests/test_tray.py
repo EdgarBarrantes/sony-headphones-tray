@@ -104,5 +104,61 @@ class Cli(unittest.TestCase):
             self.assertEqual(error, "the headphones did not answer in time")
 
 
+def card(address=XM4, active="a2dp-sink", msbc=True):
+    """A headset's sound card as `pactl -f json list cards` shows it (a real WH-1000XM4's shape)."""
+    profiles = {
+        "off": {"description": "Off", "sinks": 0, "sources": 0, "priority": 0, "available": True},
+        "headset-head-unit": {"description": "Headset Head Unit (HSP/HFP)",
+                              "sinks": 1, "sources": 1, "priority": 1, "available": True},
+        "a2dp-sink-sbc": {"description": "High Fidelity Playback (A2DP Sink, codec SBC)",
+                          "sinks": 1, "sources": 0, "priority": 18, "available": True},
+        "a2dp-sink-aac": {"description": "High Fidelity Playback (A2DP Sink, codec AAC)",
+                          "sinks": 1, "sources": 0, "priority": 19, "available": True},
+        "a2dp-sink": {"description": "High Fidelity Playback (A2DP Sink, codec LDAC)",
+                      "sinks": 1, "sources": 0, "priority": 20, "available": True},
+        "headset-head-unit-cvsd": {"description": "Headset Head Unit (HSP/HFP, codec CVSD)",
+                                   "sinks": 1, "sources": 1, "priority": 2, "available": True},
+        "headset-head-unit-msbc": {"description": "Headset Head Unit (HSP/HFP, codec mSBC)",
+                                   "sinks": 1, "sources": 1, "priority": 3, "available": msbc},
+    }
+    return {"name": "bluez_card." + address.replace(":", "_"), "active_profile": active,
+            "properties": {"api.bluez5.address": address}, "profiles": profiles}
+
+
+class CallMode(unittest.TestCase):
+    def test_finds_the_headsets_card(self):
+        cards = [{"name": "alsa_card.pci", "properties": {}}, card(OTHER), card(XM4)]
+        self.assertEqual(t.audio_card(cards, XM4.lower())["name"], "bluez_card.AC_80_0A_00_00_01")
+        self.assertIsNone(t.audio_card(cards, "00:00:00:00:00:00"))
+        self.assertIsNone(t.audio_card(cards, None))
+        self.assertIsNone(t.audio_card([], XM4))
+
+    def test_best_profiles(self):
+        c = card()
+        self.assertEqual(t.call_profile(c), "headset-head-unit-msbc")
+        self.assertEqual(t.music_profile(c), "a2dp-sink")
+        self.assertEqual(t.codec(c, "headset-head-unit-msbc"), "mSBC")
+        self.assertEqual(t.codec(c, "a2dp-sink"), "LDAC")
+        self.assertEqual(t.codec(c, "headset-head-unit"), "")
+
+    def test_without_msbc_falls_back_to_cvsd(self):
+        self.assertEqual(t.call_profile(card(msbc=False)), "headset-head-unit-cvsd")
+
+    def test_no_mic_profiles(self):
+        c = card()
+        c["profiles"] = {k: v for k, v in c["profiles"].items() if v["sources"] == 0}
+        self.assertIsNone(t.call_profile(c))
+
+    def test_in_call_mode(self):
+        self.assertFalse(t.in_call_mode(card(active="a2dp-sink")))
+        self.assertTrue(t.in_call_mode(card(active="headset-head-unit-msbc")))
+        self.assertFalse(t.in_call_mode(card(active="off")))
+
+    def test_list_shaped_profiles(self):
+        c = card()
+        c["profiles"] = [dict(v, name=k) for k, v in c["profiles"].items()]
+        self.assertEqual(t.call_profile(c), "headset-head-unit-msbc")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

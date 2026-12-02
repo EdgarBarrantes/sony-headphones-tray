@@ -11,6 +11,8 @@ the phone:
 - DSEE Extreme, pause when taken off
 - equalizer presets
 - battery level, and a notification when it drops to 20%
+- **call mode**: switch the headset to its microphone profile before a call, and back
+  to full-quality playback after (see below)
 
 The icon shows up when the headphones connect and goes away when they
 disconnect. It works in any tray that speaks StatusNotifierItem / AppIndicator:
@@ -62,6 +64,22 @@ Options (add them to the `Exec=` line of the autostart entry):
 | `--label` | Show the battery percentage next to the icon (if your tray shows labels) |
 | `--address AA:BB:...` | Only this headset, if you have more than one Sony device |
 | `--demo` | A pretend WH-1000XM4, to try it without headphones (changes don't stick) |
+
+## Call mode (the headset's microphone)
+
+Over Bluetooth, headphones either play music in high quality (A2DP: LDAC, AAC, SBC...)
+with the microphone off, or do calls (HFP) with the microphone on and both directions
+at call quality (mSBC, 16 kHz, where the headset and adapter support it; CVSD, 8 kHz,
+otherwise). They can't do both at once.
+
+**Call mode (headset mic)** in the menu switches to the best call profile the headset
+offers; untick it after the call to go back to the best music profile. Do it *before*
+joining: some apps (Signal, for one) lose their sound if the headset switches in the
+middle of a call, which is what PipeWire's own automatic switching does. The tick
+follows changes made elsewhere (sound settings, `pactl`, a keyboard shortcut).
+
+This uses PipeWire or PulseAudio through `pactl` (from `pulseaudio-utils`, usually
+installed); without it the item stays hidden.
 
 ## When things aren't connected
 
