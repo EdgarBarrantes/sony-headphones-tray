@@ -13,6 +13,7 @@ connect to the headphones.
 from __future__ import annotations
 
 import argparse
+import base64
 import fcntl
 import json
 import os
@@ -20,6 +21,7 @@ import queue
 import signal
 import subprocess
 import sys
+import time
 import threading
 
 VERSION = "0.2.0"
@@ -384,6 +386,140 @@ class Tray:
         menu.show_all()
         return menu
 
+    def _cleanup_old_icons(self) -> None:
+        """Remove cached battery SVGs left over from previous runs."""
+        icon_dir = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+        prefix = f"sony-headphones-bat-{os.getuid()}-"
+        try:
+            for name in os.listdir(icon_dir):
+                if name.startswith(prefix) and name.endswith(".svg"):
+                    os.unlink(os.path.join(icon_dir, name))
+        except OSError:
+            pass
+
+    def _theme_headphones_inner_svg(self) -> tuple[str | None, str]:
+        """Extract the active icon theme's headphone vector shapes normalized to 22x22."""
+        fg_hex = "#fcfcfc"
+        try:
+            ctx = self.header.get_style_context()
+            found, color = ctx.lookup_color("theme_fg_color")
+            if not found:
+                color = ctx.get_color(Gtk.StateFlags.NORMAL)
+            luminance = 0.299 * color.red + 0.587 * color.green + 0.114 * color.blue
+            fg_hex = "#fcfcfc" if luminance > 0.5 else "#232629"
+        except Exception:  # noqa: BLE001
+            pass
+
+        try:
+            default_theme = Gtk.IconTheme.get_default()
+            theme = default_theme
+            if "KDE" in os.environ.get("XDG_CURRENT_DESKTOP", "").upper():
+                kdeglobals = os.path.expanduser("~/.config/kdeglobals")
+                if os.path.exists(kdeglobals):
+                    import configparser
+
+                    cfg = configparser.ConfigParser(strict=False)
+                    cfg.read(kdeglobals)
+                    kde_theme = cfg.get("Icons", "Theme", fallback="").strip()
+                    if kde_theme and default_theme is not None:
+                        custom = Gtk.IconTheme.new()
+                        custom.set_search_path(default_theme.get_search_path())
+                        custom.set_custom_theme(kde_theme)
+                        theme = custom
+
+            if theme is None:
+                return None, fg_hex
+
+            info = theme.lookup_icon("audio-headphones-symbolic", 22, 0)
+            if info is None:
+                info = theme.lookup_icon("audio-headphones", 22, 0)
+
+            if info is not None:
+                filename = info.get_filename()
+                if filename and filename.endswith(".svg"):
+                    import xml.etree.ElementTree as ET
+
+                    tree = ET.parse(filename)
+                    root = tree.getroot()
+                    vb_attr = root.attrib.get("viewBox")
+                    if vb_attr:
+                        vb = [float(x) for x in vb_attr.replace(",", " ").split()]
+                        vb_x, vb_y, vb_w, vb_h = vb if len(vb) == 4 else (0.0, 0.0, 22.0, 22.0)
+                    else:
+                        vb_x, vb_y = 0.0, 0.0
+                        vb_w = float(root.attrib.get("width", "22").rstrip("px"))
+                        vb_h = float(root.attrib.get("height", "22").rstrip("px"))
+                    scale_x = 22.0 / vb_w
+                    scale_y = 22.0 / vb_h
+
+                    shapes: list[str] = []
+                    for elem in root.iter():
+                        tag = elem.tag.split("}")[-1]
+                        if tag in {"path", "rect", "circle", "ellipse", "polygon"}:
+                            attrs = " ".join(
+                                f'{k}="{v}"'
+                                for k, v in elem.attrib.items()
+                                if k not in {"fill", "style", "class"}
+                            )
+                            shapes.append(
+                                f'<{tag} {attrs} fill="{fg_hex}" style="fill:{fg_hex};fill-opacity:1;stroke:none" />'
+                            )
+                    if shapes:
+                        inner = "\n    ".join(shapes)
+                        group = (
+                            f'<g transform="scale({scale_x:.4f} {scale_y:.4f}) '
+                            f'translate({-vb_x:.4f} {-vb_y:.4f})">\n    {inner}\n  </g>'
+                        )
+                        return group, fg_hex
+        except Exception:  # noqa: BLE001
+            pass
+
+        return None, fg_hex
+
+    def render_battery_icon(self, battery: int | None) -> str:
+        """Draw a centered battery gauge directly on top of the active theme's headphones."""
+        if battery is None:
+            return "audio-headphones-symbolic"
+
+        if not hasattr(self, "_icon_tag"):
+            self._icon_tag = f"{os.getpid()}-{int(time.time())}"
+            self._cleanup_old_icons()
+
+        headphone_group, fg_hex = self._theme_headphones_inner_svg()
+        if headphone_group is None:
+            return "audio-headphones-symbolic"
+
+        level = max(0, min(100, int(battery)))
+        if level >= 40:
+            fill_hex = "#27ae60"
+        elif level >= 21:
+            fill_hex = "#f67400"
+        else:
+            fill_hex = "#da4453"
+
+        # Inner battery cavity spans y=9 to y=18 (total height = 9px)
+        height = round((level / 100) * 9, 2)
+        y = round(9 + (9 - height), 2)
+
+        svg = f"""<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://w3.org" width="22" height="22" viewBox="0 0 22 22">
+  {headphone_group}
+  <path fill="{fg_hex}"
+        d="M 10 6.5 L 10 7.5 L 8.5 7.5 L 8.5 19 L 13.5 19 L 13.5 7.5 L 12 7.5 L 12 6.5 L 10 6.5 z M 9.5 8.5 L 12.5 8.5 L 12.5 18 L 9.5 18 L 9.5 8.5 z" />
+  <rect x="9.75" y="{y}" width="2.5" height="{height}" fill="{fill_hex}" />
+</svg>"""
+
+        icon_dir = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+        tag = fg_hex.lstrip("#")
+        path = os.path.join(
+            icon_dir,
+            f"sony-headphones-bat-{os.getuid()}-{self._icon_tag}-{tag}-{level}.svg",
+        )
+        if not os.path.exists(path):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(svg)
+        return path
+
     def update_ui(self) -> None:
         s, sit = self.state, self.situation
         name = self.device["name"] if self.device else None
@@ -434,6 +570,8 @@ class Tray:
 
         if sit == NO_BLUETOOTH:
             self.ind.set_icon_full("bluetooth-disabled-symbolic", text)
+        elif has_state and s.get("battery") is not None:
+            self.ind.set_icon_full(self.render_battery_icon(s["battery"]), text)
         else:
             self.ind.set_icon_full("audio-headphones-symbolic", text)
         if self.args.label:

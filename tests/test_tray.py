@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import sony_headphones_tray as t  # noqa: E402
@@ -159,6 +160,114 @@ class CallMode(unittest.TestCase):
         c["profiles"] = [dict(v, name=k) for k, v in c["profiles"].items()]
         self.assertEqual(t.call_profile(c), "headset-head-unit-msbc")
 
+class TestBatteryIcon(unittest.TestCase):
+    def _make_tray(self, fg_luminance: float = 0.9) -> t.Tray:
+        tray = t.Tray.__new__(t.Tray)
+        color = MagicMock(red=fg_luminance, green=fg_luminance, blue=fg_luminance)
+        ctx = MagicMock()
+        ctx.lookup_color.return_value = (True, color)
+        tray.header = MagicMock()
+        tray.header.get_style_context.return_value = ctx
+        return tray
+
+    def test_none_battery_returns_symbolic(self) -> None:
+        tray = self._make_tray()
+        self.assertEqual(tray.render_battery_icon(None), "audio-headphones-symbolic")
+
+    def test_thresholds_and_viewbox_scaling(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir, patch.dict(
+            os.environ, {"XDG_RUNTIME_DIR": tmpdir, "XDG_CURRENT_DESKTOP": "GNOME"}
+        ):
+            sample_svg = os.path.join(tmpdir, "audio-headphones-symbolic.svg")
+            with open(sample_svg, "w", encoding="utf-8") as f:
+                f.write(
+                    '<svg xmlns="http://w3.org" viewBox="0 0 16 16">'
+                    '<path d="M 8 2 A 6 6 0 0 0 2 8 L 2 14 L 5 14 L 5 9 L 3 9 L 3 8 A 5 5 0 0 1 13 8 L 13 9 L 11 9 L 11 14 L 14 14 L 14 8 A 6 6 0 0 0 8 2 z" />'
+                    "</svg>"
+                )
+
+            info = MagicMock()
+            info.get_filename.return_value = sample_svg
+            theme = MagicMock()
+            theme.lookup_icon.return_value = info
+
+            mock_gtk = MagicMock()
+            mock_gtk.IconTheme.get_default.return_value = theme
+            mock_gtk.StateFlags.NORMAL = 0
+
+            with patch.object(t, "Gtk", mock_gtk, create=True):
+                tray = self._make_tray(fg_luminance=0.9)
+
+                high_path = tray.render_battery_icon(85)
+                self.assertTrue(os.path.exists(high_path))
+                with open(high_path, encoding="utf-8") as f:
+                    high_svg = f.read()
+                self.assertIn("#27ae60", high_svg)
+                self.assertIn('fill="#fcfcfc"', high_svg)
+                self.assertIn("scale(1.3750 1.3750)", high_svg)
+
+                med_path = tray.render_battery_icon(30)
+                with open(med_path, encoding="utf-8") as f:
+                    self.assertIn("#f67400", f.read())
+
+                low_path = tray.render_battery_icon(15)
+                with open(low_path, encoding="utf-8") as f:
+                    self.assertIn("#da4453", f.read())
+
+    def test_light_panel_and_nonzero_viewbox_origin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir, patch.dict(
+            os.environ, {"XDG_RUNTIME_DIR": tmpdir, "XDG_CURRENT_DESKTOP": "XFCE"}
+        ):
+            sample_svg = os.path.join(tmpdir, "audio-headphones.svg")
+            with open(sample_svg, "w", encoding="utf-8") as f:
+                f.write(
+                    '<svg xmlns="http://w3.org" viewBox="2 2 22 22">'
+                    '<rect x="4" y="4" width="14" height="14" />'
+                    "</svg>"
+                )
+
+            info = MagicMock()
+            info.get_filename.return_value = sample_svg
+            theme = MagicMock()
+            theme.lookup_icon.return_value = info
+
+            mock_gtk = MagicMock()
+            mock_gtk.IconTheme.get_default.return_value = theme
+            mock_gtk.StateFlags.NORMAL = 0
+
+            with patch.object(t, "Gtk", mock_gtk, create=True):
+                tray = self._make_tray(fg_luminance=0.1)
+                path = tray.render_battery_icon(60)
+                with open(path, encoding="utf-8") as f:
+                    svg = f.read()
+                self.assertIn('fill="#232629"', svg)
+                self.assertIn("translate(-2.0000 -2.0000)", svg)
+
+    def test_missing_theme_falls_back_to_symbolic(self) -> None:
+        mock_gtk = MagicMock()
+        mock_gtk.IconTheme.get_default.return_value = None
+        with patch.dict(os.environ, {"XDG_CURRENT_DESKTOP": "GNOME"}), patch.object(
+            t, "Gtk", mock_gtk, create=True
+        ):
+            tray = self._make_tray()
+            self.assertEqual(tray.render_battery_icon(50), "audio-headphones-symbolic")
+
+    def test_cleanup_old_icons_removes_only_stale_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir, patch.dict(
+            os.environ, {"XDG_RUNTIME_DIR": tmpdir}
+        ):
+            uid = os.getuid()
+            stale = os.path.join(tmpdir, f"sony-headphones-bat-{uid}-99999-12345-fcfcfc-80.svg")
+            unrelated = os.path.join(tmpdir, "other-app-icon.svg")
+            for p in (stale, unrelated):
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write("<svg/>")
+
+            tray = self._make_tray()
+            tray._cleanup_old_icons()
+
+            self.assertFalse(os.path.exists(stale))
+            self.assertTrue(os.path.exists(unrelated))
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
