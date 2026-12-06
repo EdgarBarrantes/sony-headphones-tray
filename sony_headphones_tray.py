@@ -564,10 +564,11 @@ class Tray:
             self.syncing = False
 
         if sit == NO_BLUETOOTH:
-            self.ind.set_icon_full("bluetooth-disabled-symbolic", text)
+            icon = "bluetooth-disabled-symbolic"
         else:
-            self.ind.set_icon_full("audio-headphones-symbolic", text)
+            icon = "audio-headphones-symbolic"
 
+        self.ind.set_icon_full(icon, text)
         if self.args.label:
             label = f"{s['battery']}%" if has_state and s.get("battery") is not None else ""
             self.ind.set_label(label, "100%")
