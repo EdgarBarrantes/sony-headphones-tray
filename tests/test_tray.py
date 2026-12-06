@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import sony_headphones_tray as t  # noqa: E402
@@ -159,6 +160,65 @@ class CallMode(unittest.TestCase):
         c["profiles"] = [dict(v, name=k) for k, v in c["profiles"].items()]
         self.assertEqual(t.call_profile(c), "headset-head-unit-msbc")
 
+class TestKdeTooltipBridge(unittest.TestCase):
+    def _make_bridge(self) -> tuple[t._KdeSniBridge, MagicMock, MagicMock]:
+        mock_bus = MagicMock()
+        mock_gio = MagicMock()
+        mock_gio.BusType.SESSION = 2
+        mock_gio.BusNameOwnerFlags.NONE = 0
+        mock_gio.bus_get_sync.return_value = mock_bus
+
+        # Lightweight GLib.Variant stand-in that records (sig, value)
+        mock_glib = MagicMock()
+        mock_glib.Variant.side_effect = lambda sig, val: (sig, val)
+
+        with patch.dict("sys.modules", {"gi.repository": MagicMock(Gio=mock_gio, GLib=mock_glib)}):
+            bridge = t._KdeSniBridge(
+                "sony-headphones-tray",
+                "/org/ayatana/NotificationItem/sony_headphones_tray/Menu",
+            )
+        return bridge, mock_bus, mock_glib
+
+    def test_initial_properties_and_tooltip_format(self) -> None:
+        bridge, _, _ = self._make_bridge()
+        self.assertEqual(bridge._on_get_prop(None, "", "", "", "Category"), ("s", "Hardware"))
+        self.assertEqual(bridge._on_get_prop(None, "", "", "", "Id"), ("s", "sony-headphones-tray-kde"))
+        self.assertEqual(bridge._on_get_prop(None, "", "", "", "Status"), ("s", "Active"))
+        self.assertEqual(bridge._on_get_prop(None, "", "", "", "ItemIsMenu"), ("b", True))
+        self.assertEqual(
+            bridge._on_get_prop(None, "", "", "", "Menu"),
+            ("o", "/org/ayatana/NotificationItem/sony_headphones_tray/Menu"),
+        )
+        self.assertEqual(
+            bridge._on_get_prop(None, "", "", "", "ToolTip"),
+            ("(sa(iiay)ss)", ("", [], "Sony Headphones", "")),
+        )
+
+    def test_update_emits_signals_and_updates_tooltip_and_status(self) -> None:
+        bridge, mock_bus, _ = self._make_bridge()
+        mock_bus.emit_signal.reset_mock()
+
+        bridge.update("audio-headphones-symbolic", "WH-1000XM4", subtitle="Battery: 78%", active=True)
+
+        self.assertEqual(
+            bridge._on_get_prop(None, "", "", "", "ToolTip"),
+            ("(sa(iiay)ss)", ("", [], "WH-1000XM4", "Battery: 78%")),
+        )
+        emitted = [call.args[3] for call in mock_bus.emit_signal.call_args_list]
+        self.assertIn("NewTitle", emitted)
+        self.assertIn("NewToolTip", emitted)
+        self.assertNotIn("NewIcon", emitted)
+
+        # Calling update with identical values should not emit duplicate D-Bus signals
+        mock_bus.emit_signal.reset_mock()
+        bridge.update("audio-headphones-symbolic", "WH-1000XM4", subtitle="Battery: 78%", active=True)
+        mock_bus.emit_signal.assert_not_called()
+
+        # Toggling active=False updates Status to Passive and emits NewStatus
+        bridge.update("audio-headphones-symbolic", "WH-1000XM4", subtitle="Not connected", active=False)
+        self.assertEqual(bridge._on_get_prop(None, "", "", "", "Status"), ("s", "Passive"))
+        emitted = [call.args[3] for call in mock_bus.emit_signal.call_args_list]
+        self.assertIn("NewStatus", emitted)
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
