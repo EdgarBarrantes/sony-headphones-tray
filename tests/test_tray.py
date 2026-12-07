@@ -168,57 +168,67 @@ class TestKdeTooltipBridge(unittest.TestCase):
         mock_gio.BusNameOwnerFlags.NONE = 0
         mock_gio.bus_get_sync.return_value = mock_bus
 
-        # Lightweight GLib.Variant stand-in that records (sig, value)
         mock_glib = MagicMock()
         mock_glib.Variant.side_effect = lambda sig, val: (sig, val)
 
-        with patch.dict("sys.modules", {"gi.repository": MagicMock(Gio=mock_gio, GLib=mock_glib)}):
-            bridge = t._KdeSniBridge(
-                "sony-headphones-tray",
-                "/org/ayatana/NotificationItem/sony_headphones_tray/Menu",
-            )
-        return bridge, mock_bus, mock_glib
+        mock_ai = MagicMock()
+        mock_ai.IndicatorStatus.ACTIVE = 1
+        mock_ai.IndicatorStatus.PASSIVE = 0
+
+        mock_menu = MagicMock()
+        mock_menu.get_children.return_value = []
+
+        with (
+            patch.object(t, "AI", mock_ai),
+            patch.dict("sys.modules", {"gi.repository": MagicMock(Gio=mock_gio, GLib=mock_glib)}),
+        ):
+            bridge = t._KdeSniBridge("sony-headphones-tray", mock_menu)
+        return bridge, mock_bus, mock_ai
 
     def test_initial_properties_and_tooltip_format(self) -> None:
         bridge, _, _ = self._make_bridge()
-        self.assertEqual(bridge._on_get_prop(None, "", "", "", "Category"), ("s", "Hardware"))
-        self.assertEqual(bridge._on_get_prop(None, "", "", "", "Id"), ("s", "sony-headphones-tray-kde"))
-        self.assertEqual(bridge._on_get_prop(None, "", "", "", "Status"), ("s", "Active"))
-        self.assertEqual(bridge._on_get_prop(None, "", "", "", "ItemIsMenu"), ("b", True))
+        self.assertEqual(bridge._sni_prop(None, "", "", "", "Category"), ("s", "Hardware"))
+        self.assertEqual(bridge._sni_prop(None, "", "", "", "Id"), ("s", "sony-headphones-tray"))
+        self.assertEqual(bridge._sni_prop(None, "", "", "", "Status"), ("s", "Passive"))
+        self.assertEqual(bridge._sni_prop(None, "", "", "", "ItemIsMenu"), ("b", True))
+        self.assertEqual(bridge._sni_prop(None, "", "", "", "Menu"), ("o", "/StatusNotifierMenu"))
         self.assertEqual(
-            bridge._on_get_prop(None, "", "", "", "Menu"),
-            ("o", "/org/ayatana/NotificationItem/sony_headphones_tray/Menu"),
-        )
-        self.assertEqual(
-            bridge._on_get_prop(None, "", "", "", "ToolTip"),
+            bridge._sni_prop(None, "", "", "", "ToolTip"),
             ("(sa(iiay)ss)", ("", [], "Sony Headphones", "")),
         )
 
-    def test_update_emits_signals_and_updates_tooltip_and_status(self) -> None:
-        bridge, mock_bus, _ = self._make_bridge()
+    def test_setters_emit_signals_and_deduplicate(self) -> None:
+        bridge, mock_bus, mock_ai = self._make_bridge()
         mock_bus.emit_signal.reset_mock()
 
-        bridge.update("audio-headphones-symbolic", "WH-1000XM4", subtitle="Battery: 78%", active=True)
+        with patch.object(t, "AI", mock_ai):
+            bridge.set_title("WH-1000XM4 · 78%")
+            bridge.set_tooltip("WH-1000XM4", "Battery: 78%")
+            bridge.set_status(mock_ai.IndicatorStatus.ACTIVE)
 
-        self.assertEqual(
-            bridge._on_get_prop(None, "", "", "", "ToolTip"),
-            ("(sa(iiay)ss)", ("", [], "WH-1000XM4", "Battery: 78%")),
-        )
-        emitted = [call.args[3] for call in mock_bus.emit_signal.call_args_list]
-        self.assertIn("NewTitle", emitted)
-        self.assertIn("NewToolTip", emitted)
-        self.assertNotIn("NewIcon", emitted)
+            self.assertEqual(
+                bridge._sni_prop(None, "", "", "", "ToolTip"),
+                ("(sa(iiay)ss)", ("", [], "WH-1000XM4", "Battery: 78%")),
+            )
+            self.assertEqual(bridge._sni_prop(None, "", "", "", "Status"), ("s", "Active"))
+            emitted = [call.args[3] for call in mock_bus.emit_signal.call_args_list]
+            self.assertIn("NewTitle", emitted)
+            self.assertIn("NewToolTip", emitted)
+            self.assertIn("NewStatus", emitted)
+            self.assertNotIn("NewIcon", emitted)
 
-        # Calling update with identical values should not emit duplicate D-Bus signals
-        mock_bus.emit_signal.reset_mock()
-        bridge.update("audio-headphones-symbolic", "WH-1000XM4", subtitle="Battery: 78%", active=True)
-        mock_bus.emit_signal.assert_not_called()
+            # Calling setters again with identical values should not emit duplicate SNI signals
+            mock_bus.emit_signal.reset_mock()
+            bridge.set_title("WH-1000XM4 · 78%")
+            bridge.set_tooltip("WH-1000XM4", "Battery: 78%")
+            bridge.set_icon_full("audio-headphones-symbolic", "")
+            mock_bus.emit_signal.assert_not_called()
 
-        # Toggling active=False updates Status to Passive and emits NewStatus
-        bridge.update("audio-headphones-symbolic", "WH-1000XM4", subtitle="Not connected", active=False)
-        self.assertEqual(bridge._on_get_prop(None, "", "", "", "Status"), ("s", "Passive"))
-        emitted = [call.args[3] for call in mock_bus.emit_signal.call_args_list]
-        self.assertIn("NewStatus", emitted)
+            # Toggling back to PASSIVE emits NewStatus
+            bridge.set_status(mock_ai.IndicatorStatus.PASSIVE)
+            self.assertEqual(bridge._sni_prop(None, "", "", "", "Status"), ("s", "Passive"))
+            emitted = [call.args[3] for call in mock_bus.emit_signal.call_args_list]
+            self.assertIn("NewStatus", emitted)
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
