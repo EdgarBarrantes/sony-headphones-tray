@@ -263,128 +263,143 @@ def load_gui() -> None:
     DBusGMainLoop(set_as_default=True)
     Gtk, GLib, AI, dbus = gtk, glib, indicator, dbus_module
 
-_SNI_IFACE_XML = """
-<node>
-  <interface name="org.kde.StatusNotifierItem">
-    <property name="Category" type="s" access="read"/>
-    <property name="Id" type="s" access="read"/>
-    <property name="Title" type="s" access="read"/>
-    <property name="Status" type="s" access="read"/>
-    <property name="IconName" type="s" access="read"/>
-    <property name="ToolTip" type="(sa(iiay)ss)" access="read"/>
-    <property name="Menu" type="o" access="read"/>
-    <property name="ItemIsMenu" type="b" access="read"/>
-    <method name="Activate">
-      <arg name="x" type="i" direction="in"/>
-      <arg name="y" type="i" direction="in"/>
-    </method>
-    <method name="ContextMenu">
-      <arg name="x" type="i" direction="in"/>
-      <arg name="y" type="i" direction="in"/>
-    </method>
-    <signal name="NewTitle"/>
-    <signal name="NewIcon"/>
-    <signal name="NewToolTip"/>
-    <signal name="NewStatus"><arg type="s"/></signal>
-  </interface>
-</node>
-"""
+_SNI_XML = """<node><interface name="org.kde.StatusNotifierItem">
+  <property name="Category" type="s" access="read"/><property name="Id" type="s" access="read"/>
+  <property name="Title" type="s" access="read"/><property name="Status" type="s" access="read"/>
+  <property name="IconName" type="s" access="read"/><property name="ToolTip" type="(sa(iiay)ss)" access="read"/>
+  <property name="Menu" type="o" access="read"/><property name="ItemIsMenu" type="b" access="read"/>
+  <signal name="NewTitle"/><signal name="NewIcon"/><signal name="NewToolTip"/>
+  <signal name="NewStatus"><arg type="s"/></signal>
+</interface></node>"""
+
+_MENU_XML = """<node><interface name="com.canonical.dbusmenu">
+  <property name="Version" type="u" access="read"/>
+  <method name="GetLayout">
+    <arg name="parentId" type="i" direction="in"/><arg name="recursionDepth" type="i" direction="in"/>
+    <arg name="propertyNames" type="as" direction="in"/><arg name="revision" type="u" direction="out"/>
+    <arg name="layout" type="(ia{sv}av)" direction="out"/>
+  </method>
+  <method name="Event">
+    <arg name="id" type="i" direction="in"/><arg name="eventId" type="s" direction="in"/>
+    <arg name="data" type="v" direction="in"/><arg name="timestamp" type="u" direction="in"/>
+  </method>
+  <method name="AboutToShow"><arg name="id" type="i" direction="in"/><arg name="needUpdate" type="b" direction="out"/></method>
+  <signal name="LayoutUpdated"><arg name="revision" type="u"/><arg name="parent" type="i"/></signal>
+</interface></node>"""
 
 
 class _KdeSniBridge:
-    """Expose StatusNotifierItem.ToolTip on KDE while reusing AppIndicator's DBusMenu."""
+    """Drop-in AppIndicator replacement for KDE Plasma with ToolTip support over Gio."""
 
-    OBJ_PATH = "/StatusNotifierItem"
-
-    def __init__(self, app_id: str, menu_path: str) -> None:
+    def __init__(self, app_id: str, menu: Any) -> None:
         from gi.repository import Gio, GLib
 
-        self._GLib = GLib
-        self._id = f"{app_id}-kde"
-        self._menu_path = menu_path
-        self._title = "Sony Headphones"
-        self._tooltip = "Sony Headphones"
-        self._subtitle = ""
-        self._icon = "audio-headphones-symbolic"
-        self._status = "Active"
+        self._V = GLib.Variant
+        self._id, self._menu, self._rev, self._items = app_id, menu, 1, {}
+        self._title = self._tooltip = "Sony Headphones"
+        self._subtitle, self._icon, self._status = "", "audio-headphones-symbolic", "Passive"
         self._bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-        self._bus_name = f"org.kde.StatusNotifierItem-{os.getpid()}-1"
-
-        node = Gio.DBusNodeInfo.new_for_xml(_SNI_IFACE_XML)
-        self._reg_id = self._bus.register_object(
-            self.OBJ_PATH,
-            node.interfaces[0],
-            self._on_method,
-            self._on_get_prop,
-            None,
+        self._sni_reg = self._bus.register_object(
+            "/StatusNotifierItem", Gio.DBusNodeInfo.new_for_xml(_SNI_XML).interfaces[0],
+            lambda *a: a[-1].return_value(None), self._sni_prop, None,
         )
-        self._owner_id = Gio.bus_own_name_on_connection(
-            self._bus,
-            self._bus_name,
-            Gio.BusNameOwnerFlags.NONE,
-            self._on_name_acquired,
-            None,
+        self._menu_reg = self._bus.register_object(
+            "/StatusNotifierMenu", Gio.DBusNodeInfo.new_for_xml(_MENU_XML).interfaces[0],
+            self._menu_call, lambda *a: self._V("u", 3) if a[4] == "Version" else None, None,
+        )
+        self._owner = Gio.bus_own_name_on_connection(
+            self._bus, f"org.kde.StatusNotifierItem-{os.getpid()}-1", Gio.BusNameOwnerFlags.NONE,
+            lambda c, n: c.call("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher",
+                                "org.kde.StatusNotifierWatcher", "RegisterStatusNotifierItem",
+                                self._V("(s)", (n,)), None, 0, -1, None, None), None,
         )
 
-    def _on_name_acquired(self, conn: Any, name: str) -> None:
-        conn.call(
-            "org.kde.StatusNotifierWatcher",
-            "/StatusNotifierWatcher",
-            "org.kde.StatusNotifierWatcher",
-            "RegisterStatusNotifierItem",
-            self._GLib.Variant("(s)", (name,)),
-            None,
-            0,
-            -1,
-            None,
-            None,
-        )
+    def _emit(self, iface: str, path: str, sig: str, arg: Any = None) -> None:
+        self._bus.emit_signal(None, path, iface, sig, arg)
 
-    def _on_method(self, conn: Any, sender: str, path: str, iface: str, method: str, params: Any, inv: Any) -> None:
-        inv.return_value(None)
+    def _sni_prop(self, _c: Any, _s: str, _p: str, _i: str, prop: str) -> Any:
+        V = self._V
+        return {
+            "Category": V("s", "Hardware"), "Id": V("s", self._id), "Title": V("s", self._title),
+            "ToolTip": V("(sa(iiay)ss)", ("", [], self._tooltip, self._subtitle)),
+            "Status": V("s", self._status), "IconName": V("s", self._icon),
+            "Menu": V("o", "/StatusNotifierMenu"), "ItemIsMenu": V("b", True),
+        }.get(prop)
 
-    def _on_get_prop(self, conn: Any, sender: str, path: str, iface: str, prop: str) -> Any:
-        V = self._GLib.Variant
-        if prop == "Category":
-            return V("s", "Hardware")
-        if prop == "Id":
-            return V("s", self._id)
-        if prop == "Title":
-            return V("s", self._title)
-        if prop == "ToolTip":
-            # (icon_name, icon_pixmap[], title, subtitle)
-            return V("(sa(iiay)ss)", ("", [], self._tooltip, self._subtitle))
-        if prop == "Status":
-            return V("s", self._status)
-        if prop == "IconName":
-            return V("s", self._icon)
-        if prop == "ToolTip":
-            return V("(sa(iiay)ss)", ("", [], self._tooltip, ""))
-        if prop == "Menu":
-            return V("o", self._menu_path)
-        if prop == "ItemIsMenu":
-            return V("b", True)
-        return None
+    def _item_props(self, item: Any) -> dict[str, Any]:
+        V = self._V
+        if isinstance(item, Gtk.SeparatorMenuItem):
+            return {"type": V("s", "separator"), "visible": V("b", item.get_visible())}
+        props: dict[str, Any] = {
+            "label": V("s", item.get_label() or ""), "enabled": V("b", item.get_sensitive()),
+            "visible": V("b", item.get_visible()),
+        }
+        if isinstance(item, Gtk.CheckMenuItem):
+            props["toggle-type"] = V("s", "radio" if item.get_draw_as_radio() else "checkmark")
+            props["toggle-state"] = V("i", int(item.get_active()))
+        if item.get_submenu() is not None:
+            props["children-display"] = V("s", "submenu")
+        return props
 
-    def update(self, icon: str, text: str, subtitle: str = "", active: bool = True) -> None:
-        new_status = "Active" if active else "Passive"
-        icon_changed = icon != self._icon
-        text_changed = (text != self._tooltip) or (subtitle != self._subtitle)
-        status_changed = new_status != self._status
-        self._icon = icon
-        self._title = text
-        self._tooltip = text
-        self._subtitle = subtitle
-        self._status = new_status
-        if icon_changed:
-            self._bus.emit_signal(None, self.OBJ_PATH, "org.kde.StatusNotifierItem", "NewIcon", None)
-        if text_changed:
-            self._bus.emit_signal(None, self.OBJ_PATH, "org.kde.StatusNotifierItem", "NewTitle", None)
-            self._bus.emit_signal(None, self.OBJ_PATH, "org.kde.StatusNotifierItem", "NewToolTip", None)
-        if status_changed:
-            self._bus.emit_signal(
-                None, self.OBJ_PATH, "org.kde.StatusNotifierItem", "NewStatus", self._GLib.Variant("(s)", (new_status,))
-            )
+    def _serialize(self, iid: int, obj: Any, depth: int, seq: list[int]) -> tuple[int, dict[str, Any], list[Any]]:
+        V = self._V
+        props = {"children-display": V("s", "submenu")} if iid == 0 else self._item_props(obj)
+        sub = self._menu if iid == 0 else obj.get_submenu()
+        kids = []
+        if sub is not None and depth != 0:
+            for ch in sub.get_children():
+                cid = seq[0]
+                seq[0] += 1
+                self._items[cid] = ch
+                kids.append(V("(ia{sv}av)", self._serialize(cid, ch, depth - 1 if depth > 0 else -1, seq)))
+        return (iid, props, kids)
+
+    def _menu_call(self, _c: Any, _s: str, _p: str, _i: str, method: str, params: Any, inv: Any) -> None:
+        V = self._V
+        if method == "GetLayout":
+            pid, depth, _ = params.unpack()
+            if pid == 0:
+                self._items.clear()
+                layout = self._serialize(0, self._menu, depth, [1])
+            else:
+                t = self._items.get(pid)
+                layout = self._serialize(pid, t, depth, [max(self._items, default=0) + 1]) if t else (pid, {}, [])
+            inv.return_value(V("(u(ia{sv}av))", (self._rev, layout)))
+        elif method == "Event":
+            iid, ev, _, _ = params.unpack()
+            if ev == "clicked" and iid in self._items:
+                self._items[iid].activate()
+            inv.return_value(None)
+        elif method == "AboutToShow":
+            inv.return_value(V("(b)", (True,)))
+        else:
+            inv.return_value(None)
+
+    def set_title(self, title: str) -> None:
+        if title != self._title:
+            self._title = title
+            self._emit("org.kde.StatusNotifierItem", "/StatusNotifierItem", "NewTitle")
+
+    def set_icon_full(self, icon: str, _desc: str = "") -> None:
+        if icon != self._icon:
+            self._icon = icon
+            self._emit("org.kde.StatusNotifierItem", "/StatusNotifierItem", "NewIcon")
+
+    def set_label(self, _label: str, _guide: str = "") -> None:
+        pass
+
+    def set_status(self, status: Any) -> None:
+        new_status = "Active" if status == AI.IndicatorStatus.ACTIVE else "Passive"
+        if new_status != self._status:
+            self._status = new_status
+            self._emit("org.kde.StatusNotifierItem", "/StatusNotifierItem", "NewStatus", self._V("(s)", (new_status,)))
+        self._rev += 1
+        self._emit("com.canonical.dbusmenu", "/StatusNotifierMenu", "LayoutUpdated", self._V("(ui)", (self._rev, 0)))
+
+    def set_tooltip(self, title: str, subtitle: str = "") -> None:
+        if (title, subtitle) != (self._tooltip, self._subtitle):
+            self._tooltip, self._subtitle = title, subtitle
+            self._emit("org.kde.StatusNotifierItem", "/StatusNotifierItem", "NewToolTip")
 
 class Tray:
     def __init__(self, args):
@@ -406,18 +421,17 @@ class Tray:
         if not args.demo:
             threading.Thread(target=self.watch_audio, daemon=True).start()
 
-        self.ind = AI.Indicator.new("sony-headphones-tray", "audio-headphones-symbolic",
-                                    AI.IndicatorCategory.HARDWARE)
-        self.ind.set_menu(self.build_menu())
-
-        self._kde_sni: _KdeSniBridge | None = None
+        menu = self.build_menu()
+        self.ind = None
         if "KDE" in os.environ.get("XDG_CURRENT_DESKTOP", "").upper():
             try:
-                menu_path = "/org/ayatana/NotificationItem/sony_headphones_tray/Menu"
-                self._kde_sni = _KdeSniBridge("sony-headphones-tray", menu_path)
-                self.ind.set_status(AI.IndicatorStatus.PASSIVE)
+                self.ind = _KdeSniBridge("sony-headphones-tray", menu)
             except Exception:  # noqa: BLE001
-                self._kde_sni = None
+                pass
+        if self.ind is None:
+            self.ind = AI.Indicator.new("sony-headphones-tray", "audio-headphones-symbolic",
+                                        AI.IndicatorCategory.HARDWARE)
+            self.ind.set_menu(menu)
 
         if args.demo:
             self.set_device(True, {"path": "", "address": "00:00:00:00:00:00",
@@ -520,7 +534,8 @@ class Tray:
         name = self.device["name"] if self.device else None
         text = headline(sit, name, s)
         self.header.set_label(text)
-        self.ind.set_title(text)
+        if self.ind is not None:
+            self.ind.set_title(text)
         self.detail.set_label(self.message or "")
         self.detail.set_visible(bool(self.message))
         self.connect_item.set_visible(sit == DISCONNECTED)
@@ -564,25 +579,17 @@ class Tray:
             self.syncing = False
 
         if sit == NO_BLUETOOTH:
-            icon = "bluetooth-disabled-symbolic"
+            self.ind.set_icon_full("bluetooth-disabled-symbolic", text)
         else:
-            icon = "audio-headphones-symbolic"
-
-        self.ind.set_icon_full(icon, text)
+            self.ind.set_icon_full("audio-headphones-symbolic", text)
         if self.args.label:
             label = f"{s['battery']}%" if has_state and s.get("battery") is not None else ""
             self.ind.set_label(label, "100%")
         shown = self.args.always_show or sit in (READING, OK, UNAVAILABLE, UNSUPPORTED)
-        if getattr(self, "_kde_sni", None) is not None:
-            tip_title = name or "Sony Headphones"
-            if has_state and s.get("battery") is not None:
-                tip_sub = f"Battery: {s['battery']}%"
-            else:
-                tip_sub = text
-            self._kde_sni.update(icon, tip_title, subtitle=tip_sub, active=shown)
-            self.ind.set_status(AI.IndicatorStatus.PASSIVE)
-        else:
-            self.ind.set_status(AI.IndicatorStatus.ACTIVE if shown else AI.IndicatorStatus.PASSIVE)
+        self.ind.set_status(AI.IndicatorStatus.ACTIVE if shown else AI.IndicatorStatus.PASSIVE)
+        if isinstance(self.ind, _KdeSniBridge):
+            tip_sub = f"Battery: {s['battery']}%" if has_state and s.get("battery") is not None else text
+            self.ind.set_tooltip(name or "Sony Headphones", tip_sub)
 
     # -- clicks ---------------------------------------------------------------
 
